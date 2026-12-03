@@ -20,7 +20,7 @@ from modules.users.models import User
 from modules.users.services import create_user, get_user_by_username
 from modules.utils.agent import Deps, chat_messages_from_history, load_model_messages
 from modules.utils.auth import get_user_id_from_auth_header
-from modules.utils.database import get_session
+from modules.utils.database import async_session, get_session
 from modules.utils.geo import get_geographic_data
 from modules.utils.rate_limit import RateLimiter, get_client_ip_identifier
 from modules.utils.request import get_browser_id, get_client_ip, get_user_agent
@@ -91,9 +91,14 @@ async def post_chat(
     background_tasks: BackgroundTasks,
     user_id: Annotated[str, Depends(get_user_id_from_auth_header)],
     prompt: Annotated[str, Form()],
-    session: AsyncSession = Depends(get_session),
 ) -> StreamingResponse:
-    user = await get_user_by_username(session, user_id)
+    # No request-scoped session here. A turn streams from the model for tens of
+    # seconds, and a session held across it keeps one of the engine's pooled
+    # connections checked out the whole time, so a handful of concurrent chats
+    # would exhaust the pool. Each block below opens a short session instead,
+    # and nothing holds a connection during the geo lookup or the model call.
+    async with async_session() as session:
+        user = await get_user_by_username(session, user_id)
     now = datetime.now(UTC)
     start_time = time.time()
 
@@ -113,7 +118,8 @@ async def post_chat(
             region=geo_data["region"],
             city=geo_data["city"],
         )
-        user = await create_user(session, user)
+        async with async_session() as session:
+            user = await create_user(session, user)
         publish_user_created(user)
 
     async def stream_messages():
@@ -132,13 +138,13 @@ async def post_chat(
 
         logfire.info('Asking "{question}" from user {user_id}', question=prompt, user_id=user_id)
 
-        query = select(AgentMessage).where(AgentMessage.user_id == user.id)
-        result = await session.exec(query)
-        messages = result.all()
+        async with async_session() as session:
+            query = select(AgentMessage).where(AgentMessage.user_id == user.id)
+            result = await session.exec(query)
+            messages = result.all()
+            model_config = await get_agent_model_config(session)
 
         list_messages = load_model_messages([message.message_list for message in messages])
-        deps = Deps(session=session)
-        model_config = await get_agent_model_config(session)
 
         # Stream via agent.iter() so text emitted before AND after tool calls is
         # forwarded to the client. agent.run_stream() only streams the first
@@ -153,7 +159,7 @@ async def post_chat(
         async with agent.iter(
             prompt,
             message_history=list_messages,
-            deps=deps,
+            deps=Deps(),
             model=model_config.model,
             model_settings=build_model_settings(model_config),
         ) as agent_run:
@@ -173,14 +179,13 @@ async def post_chat(
         agent_message = AgentMessage(
             user_id=user.id, message_list=new_message_json.decode("utf-8"), created_at=now
         )
-        await add_agent_message(session, agent_message)
 
         # Calculate response time
         end_time = time.time()
         response_time_ms = int((end_time - start_time) * 1000)
         end_datetime = datetime.now(UTC)
 
-        # Save user message (outgoing)
+        # User message (outgoing)
         outgoing = Message(
             message=prompt,
             user_id=user.id,
@@ -193,10 +198,8 @@ async def post_chat(
             region=geo_data["region"],
             city=geo_data["city"],
         )
-        await add_message(session, outgoing)
-        publish_message_created(outgoing)
 
-        # Save agent response (incoming)
+        # Agent response (incoming)
         incoming = Message(
             message=accumulated_text,
             user_id=user.id,
@@ -209,7 +212,12 @@ async def post_chat(
             region=geo_data["region"],
             city=geo_data["city"],
         )
-        await add_message(session, incoming)
+
+        async with async_session() as session:
+            await add_agent_message(session, agent_message)
+            await add_message(session, outgoing)
+            await add_message(session, incoming)
+        publish_message_created(outgoing)
         publish_message_created(incoming)
 
     return StreamingResponse(
