@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
 from modules.agent.agent import agent
 from modules.agent.models import AgentModelConfig
@@ -26,12 +27,20 @@ async def empty_history(_query: object) -> SimpleNamespace:
 
 @pytest.fixture
 def db(session_tracker) -> Iterator[SimpleNamespace]:
-    """Route the endpoint's sessions through the tracker and stub its queries."""
+    """Route the endpoint's sessions through the tracker and stub its queries.
+
+    The agent's sessions come from the same factory, which post_chat hands to it.
+    """
+    history_queries = []
+
+    async def history(query: object) -> SimpleNamespace:
+        history_queries.append(str(query))
+        return SimpleNamespace(all=list)
 
     def new_session():
         session = session_tracker()
-        # The history query is the one query the endpoint runs on a session itself.
-        session.exec = empty_history
+        # The history read is the one query that runs on a session directly.
+        session.exec = history
         return session
 
     async def create_user(_session, user: User) -> User:
@@ -53,6 +62,7 @@ def db(session_tracker) -> Iterator[SimpleNamespace]:
     ):
         get_user.return_value = EXISTING_USER
         yield SimpleNamespace(
+            history_queries=history_queries,
             get_user=get_user,
             create_user=create,
             add_agent_message=add_agent_message,
@@ -102,28 +112,51 @@ async def test_send_holds_no_session_while_the_model_streams(
 ):
     if not user_exists:
         db.get_user.return_value = None
-    open_during_model_call = []
+    open_during_model_calls = []
 
-    async def answer(_messages, _info: AgentInfo) -> AsyncIterator[str]:
-        open_during_model_call.append(session_tracker.open)
-        yield "I'm "
-        yield "Andres."
+    async def answer(messages, _info: AgentInfo) -> AsyncIterator[str | dict]:
+        open_during_model_calls.append(session_tracker.open)
+        if any(
+            isinstance(part, ToolReturnPart)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        ):
+            yield "I play guitar."
+            return
+        yield "Let me look that up."
+        yield {
+            0: DeltaToolCall(
+                name="search_knowledge_base",
+                json_args=json.dumps({"category": "hobbies", "search_query": "music"}),
+                tool_call_id="call_1",
+            )
+        }
 
     with agent.override(model=FunctionModel(stream_function=answer)):
-        lines = await send(client, "Who are you?")
+        lines = await send(client, "What are your hobbies?")
 
+    reply = "Let me look that up.\n\nI play guitar."
     assert lines[0]["role"] == "user"
-    assert lines[0]["content"] == "Who are you?"
+    assert lines[0]["content"] == "What are your hobbies?"
     assert lines[-1]["role"] == "model"
-    assert lines[-1]["content"] == "I'm Andres."
+    assert lines[-1]["content"] == reply
 
-    assert open_during_model_call == [0]
+    # Neither model request, before or after the tool call, ran with a session open.
+    assert open_during_model_calls == [0, 0]
     assert session_tracker.open == 0
-    # User lookup, (new user insert), history read, and the writes after the stream.
-    assert session_tracker.opened == (3 if user_exists else 4)
+    # User lookup, (new user insert), history read, system prompt, knowledge-base
+    # search, and the writes after the stream: each in its own session.
+    assert session_tracker.opened == (5 if user_exists else 6)
     assert db.create_user.called is not user_exists
+    kb_session, _category, _embedding = kb_search.await_args.args
+    assert kb_session.tracker is session_tracker
+
+    # History is replayed oldest first, so each tool call comes before its result.
+    assert len(db.history_queries) == 1
+    assert "ORDER BY agent_messages.id" in db.history_queries[0]
 
     db.add_agent_message.assert_awaited_once()
     saved = [call.args[1] for call in db.add_message.await_args_list]
-    assert [m.message for m in saved] == ["Who are you?", "I'm Andres."]
+    assert [m.message for m in saved] == ["What are your hobbies?", reply]
     assert {m.user_id for m in saved} == {1 if user_exists else 2}

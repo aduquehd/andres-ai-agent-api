@@ -13,7 +13,7 @@ from modules.admin.realtime import publish_message_created, publish_user_created
 from modules.agent.agent import agent
 from modules.agent.services import build_model_settings, get_agent_model_config
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
-from modules.chats.services import add_agent_message, add_message
+from modules.chats.services import add_agent_message, add_message, get_agent_messages
 from modules.chats.stream import iter_streamed_text
 from modules.chats.utils.geo import backfill_user_and_messages_geo
 from modules.users.models import User
@@ -139,9 +139,8 @@ async def post_chat(
         logfire.info('Asking "{question}" from user {user_id}', question=prompt, user_id=user_id)
 
         async with async_session() as session:
-            query = select(AgentMessage).where(AgentMessage.user_id == user.id)
-            result = await session.exec(query)
-            messages = result.all()
+            # Oldest first: the model needs each tool call before its result.
+            messages = await get_agent_messages(session, user.id)
             model_config = await get_agent_model_config(session)
 
         list_messages = load_model_messages([message.message_list for message in messages])
@@ -159,7 +158,7 @@ async def post_chat(
         async with agent.iter(
             prompt,
             message_history=list_messages,
-            deps=Deps(),
+            deps=Deps(session_factory=async_session),
             model=model_config.model,
             model_settings=build_model_settings(model_config),
         ) as agent_run:
@@ -216,9 +215,9 @@ async def post_chat(
         async with async_session() as session:
             await add_agent_message(session, agent_message)
             await add_message(session, outgoing)
+            publish_message_created(outgoing)
             await add_message(session, incoming)
-        publish_message_created(outgoing)
-        publish_message_created(incoming)
+            publish_message_created(incoming)
 
     return StreamingResponse(
         stream_messages(),
