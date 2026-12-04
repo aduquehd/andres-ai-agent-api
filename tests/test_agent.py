@@ -124,3 +124,41 @@ async def test_search_knowledge_base_returns_no_data(system_prompt: str, kb_sear
     assert tool_returns[0].content == "NO_DATA"
     _session, category, _embedding = kb_search.await_args.args
     assert category == KnowledgeBaseTypeEnum.favorite_foods
+
+
+async def test_no_session_is_open_while_the_model_generates(
+    system_prompt: str, kb_search: AsyncMock, session_tracker
+):
+    open_during_model_calls = []
+
+    def call_tool(messages, _info):
+        from pydantic_ai.messages import ModelResponse, TextPart
+
+        open_during_model_calls.append(session_tracker.open)
+        if any(
+            isinstance(part, ToolReturnPart)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        ):
+            return ModelResponse(parts=[TextPart(content="You play guitar.")])
+
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="search_knowledge_base",
+                    args={"category": "hobbies", "search_query": "music"},
+                )
+            ]
+        )
+
+    with agent.override(model=FunctionModel(call_tool)):
+        await agent.run("What are your hobbies?", deps=Deps(session_factory=session_tracker))
+
+    # Both model requests ran with no session open.
+    assert open_during_model_calls == [0, 0]
+    # The system prompt and the knowledge-base search each opened and closed their own.
+    assert session_tracker.opened == 2
+    assert session_tracker.open == 0
+    session, _category, _embedding = kb_search.await_args.args
+    assert session.tracker is session_tracker

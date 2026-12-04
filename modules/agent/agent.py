@@ -27,8 +27,8 @@ agent = Agent(
 
 @agent.system_prompt(dynamic=True)
 async def system_prompt(context: RunContext[Deps]) -> str:
-    session = context.deps.session
-    return await get_agent_context(session)
+    async with context.deps.session_factory() as session:
+        return await get_agent_context(session)
 
 
 @agent.tool
@@ -59,16 +59,16 @@ async def search_knowledge_base(
     embedding = await embed_query(search_query)
     embedding_json = pydantic_core.to_json(embedding).decode()
 
-    session = context.deps.session
-    knowledge_base_list = await get_knowledge_base_embedding_list(
-        session,
-        category,
-        embedding_json,
-        limit=30,
-    )
+    async with context.deps.session_factory() as session:
+        knowledge_base_list = await get_knowledge_base_embedding_list(
+            session,
+            category,
+            embedding_json,
+            limit=30,
+        )
+        results = [{"title": kb.title, "content": kb.content} for kb in knowledge_base_list]
 
-    if not knowledge_base_list:
+    if not results:
         return "NO_DATA"
 
-    results = [{"title": kb.title, "content": kb.content} for kb in knowledge_base_list]
     return pydantic_core.to_json(results).decode()

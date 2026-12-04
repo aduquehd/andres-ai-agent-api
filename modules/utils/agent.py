@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -11,13 +12,17 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.run import AgentRunResult
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel.ext.asyncio.session import AsyncSession
 from typing_extensions import TypedDict
+
+from modules.utils.database import async_session
 
 
 @dataclass
 class Deps:
-    session: AsyncSession | None = None
+    # A factory, not a session: every database read during a run opens its own
+    # short session, so no pooled connection is held while the model generates.
+    session_factory: Callable[[], AsyncSession] = async_session
 
 
 class ChatMessage(TypedDict):

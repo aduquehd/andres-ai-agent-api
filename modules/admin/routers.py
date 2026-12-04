@@ -1031,7 +1031,7 @@ def _build_model(payload: ModelConfigPayload) -> Model:
     return model
 
 
-async def _run_test_turn(payload: ModelConfigPayload, session: AsyncSession) -> dict[str, Any]:
+async def _run_test_turn(payload: ModelConfigPayload) -> dict[str, Any]:
     """Run one real agent turn with the payload's config, streamed the way the chat runs it.
 
     A model or setting that can't be used at all is a 400; anything the provider
@@ -1043,7 +1043,7 @@ async def _run_test_turn(payload: ModelConfigPayload, session: AsyncSession) -> 
     async def stream_turn():
         async with agent.iter(
             MODEL_CONFIG_TEST_PROMPT,
-            deps=Deps(session=session),
+            deps=Deps(),
             model=model,
             model_settings=model_settings,
         ) as agent_run:
@@ -1105,7 +1105,7 @@ async def update_model_config(
     (a typo in the model id, an unsupported effort level) would take the chat
     down until someone reset it.
     """
-    test = await _run_test_turn(payload, session)
+    test = await _run_test_turn(payload)
     if not test["ok"]:
         raise HTTPException(status_code=400, detail=f"The test turn failed: {test['error']}")
     config = await session.get(AgentModelConfig, AGENT_MODEL_CONFIG_ID) or AgentModelConfig(
@@ -1132,9 +1132,6 @@ async def reset_model_config(
 
 
 @router.post("/model-config/test", dependencies=[Depends(require_admin)])
-async def test_model_config(
-    payload: ModelConfigPayload,
-    session: Annotated[AsyncSession, Depends(get_session)],
-) -> dict[str, Any]:
+async def test_model_config(payload: ModelConfigPayload) -> dict[str, Any]:
     """Run one real agent turn with the given config, without saving it."""
-    return await _run_test_turn(payload, session)
+    return await _run_test_turn(payload)
