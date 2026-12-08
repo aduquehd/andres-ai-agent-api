@@ -374,9 +374,98 @@ docker exec -it andres-ai-agent_db psql -U chat_user -d chat_agent_db \
   -c "CREATE EXTENSION IF NOT EXISTS vector;"
 ```
 
-The host also needs the AWS CLI, an instance profile granting
-`AmazonSSMManagedInstanceCore` + `AmazonEC2ContainerRegistryReadOnly`, and a
-production `.env` in `/home/ubuntu/AndresAI-Agent/` (never baked into the image).
+The host also needs the AWS CLI, the instance profile and metadata settings
+below, and a production `.env` in `/home/ubuntu/AndresAI-Agent/` (never baked
+into the image).
+
+#### Instance profile
+
+The instance profile is the only AWS identity on the server, so its role gets
+only what the deploy needs:
+
+- **`AmazonSSMManagedInstanceCore`** (AWS managed). Lets the deploy workflow run
+  `scripts/deploy.sh` through SSM, and lets you open Session Manager shells and
+  the database tunnel described below.
+- **An inline ECR policy** (`ecr-pull-andres-ai`). Allows the registry login
+  and pulls from this project's repository. The `Deny` blocks pulls from every
+  other repository in the account, even one whose repository policy lets
+  anyone pull. Don't attach `AmazonEC2ContainerRegistryReadOnly`: it allows
+  pulls from every repository in the account.
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "EcrLogin",
+        "Effect": "Allow",
+        "Action": "ecr:GetAuthorizationToken",
+        "Resource": "*"
+      },
+      {
+        "Sid": "PullAndresAiImages",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchGetImage"
+        ],
+        "Resource": ["arn:aws:ecr:us-east-1:<account-id>:repository/andres-ai-api"]
+      },
+      {
+        "Sid": "DenyPullOutsideAndresAi",
+        "Effect": "Deny",
+        "Action": [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchGetImage"
+        ],
+        "NotResource": ["arn:aws:ecr:us-east-1:<account-id>:repository/andres-ai-api"]
+      }
+    ]
+  }
+  ```
+
+  To deploy images from another ECR repository, add it to both lists.
+- **An inline Parameter Store deny** (`deny-parameter-store-reads`).
+  `AmazonSSMManagedInstanceCore` also allows reading every Parameter Store
+  parameter in the account, and nothing on this server needs that. An explicit
+  `Deny` still applies if a broader policy is attached later. Remove it if you
+  ever use `{{ssm:...}}` parameters in SSM documents run on this host.
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "NoParameterStoreReads",
+        "Effect": "Deny",
+        "Action": [
+          "ssm:GetParameter",
+          "ssm:GetParameters",
+          "ssm:GetParametersByPath",
+          "ssm:GetParameterHistory"
+        ],
+        "Resource": "*"
+      }
+    ]
+  }
+  ```
+
+#### Instance metadata
+
+Require IMDSv2 with a hop limit of 1. The server itself can still get the
+role's credentials, but the containers can't, because traffic from Docker's
+bridge network takes one more hop:
+
+```bash
+aws ec2 modify-instance-metadata-options --instance-id <instance-id> \
+  --http-tokens required --http-put-response-hop-limit 1
+```
+
+New instances can launch with a hop limit of 2. AMIs that require IMDSv2
+default to 2, and this server did too. Run the command again whenever the
+server is rebuilt.
 
 ### Rolling back
 
