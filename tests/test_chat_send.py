@@ -2,6 +2,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import ANY, AsyncMock, patch
 
 import anyio
@@ -200,8 +201,13 @@ async def test_send_clips_the_user_agent_and_ip_to_their_columns(
     user_agent: bytes,
 ):
     db.get_user.return_value = None
-    with agent.override(model=FunctionModel(stream_function=say_hello)):
-        await send(client, "Hi", **{"User-Agent": user_agent, "X-Forwarded-For": "1" * 60})
+    # Which headers the client IP may come from is get_client_ip's concern, so
+    # the over-long address is fed to the endpoint directly.
+    with (
+        patch.object(routers, "get_client_ip", return_value="1" * 60),
+        agent.override(model=FunctionModel(stream_function=say_hello)),
+    ):
+        await send(client, "Hi", **{"User-Agent": user_agent})
 
     expected_user_agent = user_agent.decode("latin-1")[:500]
     user = db.create_user.call_args.args[1]
@@ -275,7 +281,9 @@ async def test_send_ends_the_stream_cleanly_and_logs_a_turn_that_was_not_saved(
     caplog: pytest.LogCaptureFixture,
     capfire,
 ):
-    prompt = "What is my secret question?"
+    # No word Logfire's scrubber looks for (secret, password, session, ...): a
+    # scrubbed attribute would hide a leak from the checks at the end.
+    prompt = "What is my favourite question?"
     user_id_header = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b"
     db.get_user.return_value = User(id=4242, username=user_id_header, browser_id="browser-1")
 
@@ -313,6 +321,7 @@ async def test_send_ends_the_stream_cleanly_and_logs_a_turn_that_was_not_saved(
     ]
     assert log["attributes"]["logfire.msg"] == expected
     assert log["attributes"]["user_db_id"] == 4242
+    assert "logfire.scrubbed" not in log["attributes"]
     assert prompt not in json.dumps(log)
     assert user_id_header not in json.dumps(log)
 
@@ -361,3 +370,32 @@ async def test_a_save_that_runs_out_of_time_is_logged(
     assert [r.getMessage() for r in caplog.records] == [
         "Chat turn answered but not saved (users.id 1): TimeoutError"
     ]
+
+
+async def test_a_save_that_runs_out_of_time_still_closes_its_session(
+    db: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+):
+    # The deadline cancels the save once. Closing the session it interrupted,
+    # which hands the connection back to the pool, must still get to run;
+    # tests/test_chat_store_postgres.py checks the same against a real database.
+    monkeypatch.setattr(routers, "SAVE_TURN_TIMEOUT_S", 0.01)
+    closed = []
+
+    class ClosingSession:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            await anyio.sleep(0.01)  # stands in for SQLAlchemy resetting the connection
+            closed.append(True)
+
+    async def stuck_save(*_args) -> None:
+        await anyio.sleep(10)
+
+    db.save_turn.side_effect = stuck_save
+    monkeypatch.setattr(routers, "async_session", ClosingSession)
+
+    saved = await routers._save_answered_turn(1, *turn_rows())
+
+    assert saved is False
+    assert closed == [True]
