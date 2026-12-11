@@ -211,8 +211,8 @@ async def test_send_stores_the_client_ip_caddy_derived(
         )
     assert response.status_code == 200, response.text
 
-    saved = [call.args[1] for call in db.add_message.await_args_list]
-    assert [m.ip_address for m in saved] == [stored_ip, stored_ip]
+    db.save_turn.assert_awaited_once()
+    assert [m.ip_address for m in saved_messages(db)] == [stored_ip, stored_ip]
 
 
 async def say_hello(_messages, _info: AgentInfo) -> AsyncIterator[str]:
