@@ -1,8 +1,10 @@
 import json
+import logging
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
+import anyio
 import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
@@ -13,7 +15,7 @@ from sqlmodel import SQLModel
 from modules.agent.agent import agent
 from modules.agent.models import AgentModelConfig
 from modules.chats import routers
-from modules.chats.models import Message, MessageDirectionEnum
+from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
 from modules.chats.routers import router as chats_router
 from modules.users.models import User
 from modules.utils.database import get_session
@@ -258,4 +260,104 @@ async def test_send_publishes_the_messages_after_the_turn_is_saved(
         "saved",
         (MessageDirectionEnum.outgoing, 11, "Hi"),
         (MessageDirectionEnum.incoming, 12, "Hello."),
+    ]
+
+
+class StringDataRightTruncationError(Exception):
+    """Stands in for the driver error that a database error wraps."""
+
+
+async def test_send_ends_the_stream_cleanly_and_logs_a_turn_that_was_not_saved(
+    client: AsyncClient,
+    db: SimpleNamespace,
+    system_prompt: str,
+    kb_search: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    capfire,
+):
+    prompt = "What is my secret question?"
+    user_id_header = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b"
+    db.get_user.return_value = User(id=4242, username=user_id_header, browser_id="browser-1")
+
+    async def fail(*_args) -> None:
+        try:
+            raise StringDataRightTruncationError(f"row ({prompt}, {user_id_header})")
+        except StringDataRightTruncationError as cause:
+            raise RuntimeError(f"INSERT failed for {prompt}") from cause
+
+    db.save_turn.side_effect = fail
+
+    with (
+        patch.object(routers, "publish_message_created") as publish_message_created,
+        agent.override(model=FunctionModel(stream_function=say_hello)),
+        caplog.at_level(logging.ERROR),
+    ):
+        lines = await send(client, prompt, Authorization=f"User-Id {user_id_header}")
+
+    # The client already had the whole answer: the stream ends as usual.
+    assert lines[-1] == {"role": "model", "timestamp": ANY, "content": "Hello."}
+    publish_message_created.assert_not_called()
+
+    expected = (
+        "Chat turn answered but not saved (users.id 4242): "
+        "RuntimeError (StringDataRightTruncationError)"
+    )
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage() == expected
+    assert record.exc_info is None  # a traceback's frames would carry the prompt
+
+    [log] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict()
+        if "error_type" in span["attributes"]
+    ]
+    assert log["attributes"]["logfire.msg"] == expected
+    assert log["attributes"]["user_db_id"] == 4242
+    assert prompt not in json.dumps(log)
+    assert user_id_header not in json.dumps(log)
+
+
+def turn_rows() -> tuple[AgentMessage, Message, Message]:
+    return (
+        AgentMessage(user_id=1, message_list="[]"),
+        Message(message="Hi", direction=MessageDirectionEnum.outgoing, user_id=1),
+        Message(message="Hello.", direction=MessageDirectionEnum.incoming, user_id=1),
+    )
+
+
+async def test_the_save_finishes_when_the_client_leaves_during_it(db: SimpleNamespace):
+    finished = []
+
+    async def slow_save(*_args) -> None:
+        await anyio.sleep(0.01)  # without the shield, the cancellation lands here
+        finished.append(True)
+
+    db.save_turn.side_effect = slow_save
+
+    saved = None
+    with anyio.CancelScope() as stream:
+        # What Starlette does to the response stream when the client disconnects.
+        stream.cancel()
+        saved = await routers._save_answered_turn(1, *turn_rows())
+
+    assert saved is True
+    assert finished == [True]
+
+
+async def test_a_save_that_runs_out_of_time_is_logged(
+    db: SimpleNamespace, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(routers, "SAVE_TURN_TIMEOUT_S", 0.01)
+
+    async def stuck_save(*_args) -> None:
+        await anyio.sleep(10)
+
+    db.save_turn.side_effect = stuck_save
+
+    with caplog.at_level(logging.ERROR):
+        saved = await routers._save_answered_turn(1, *turn_rows())
+
+    assert saved is False
+    assert [r.getMessage() for r in caplog.records] == [
+        "Chat turn answered but not saved (users.id 1): TimeoutError"
     ]

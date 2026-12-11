@@ -1,5 +1,6 @@
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
 from modules.chats.services import save_turn
+from modules.utils.database import engine
 
 
 class RecordingSession:
@@ -34,3 +35,7 @@ async def test_save_turn_inserts_the_rows_in_order_and_commits_once():
         "flush",
         "commit",
     ]
+
+
+def test_database_errors_leave_out_the_row_values():
+    assert engine.sync_engine.hide_parameters

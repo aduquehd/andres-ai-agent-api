@@ -1,8 +1,11 @@
+import asyncio
 import json
+import logging
 import time
 from datetime import UTC, datetime
 from typing import Annotated
 
+import anyio
 import logfire
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, Request
 from fastapi.responses import Response, StreamingResponse
@@ -33,7 +36,57 @@ from modules.utils.request import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+# How long saving a streamed turn may take, the wait for a pooled connection included.
+SAVE_TURN_TIMEOUT_S = 10
+
+
+def _error_type(exc: BaseException) -> str:
+    """Name the error's class and its root cause's: why it failed, without any row values."""
+    root = exc
+    while isinstance(root.__cause__, Exception):  # not the CancelledError behind a timeout
+        root = root.__cause__
+    if root is exc:
+        return type(exc).__name__
+    return f"{type(exc).__name__} ({type(root).__name__})"
+
+
+async def _save_answered_turn(
+    user_db_id: int, agent_message: AgentMessage, outgoing: Message, incoming: Message
+) -> bool:
+    """Save a turn whose whole answer the client already has; False if it was not saved.
+
+    The save is shielded from cancellation: a client that leaves now (the Stop
+    button, a closed tab) makes Starlette cancel the response stream, which
+    would lose an answered turn. It has a deadline instead. It is not retried,
+    because a commit that timed out may still have landed and a second one
+    could store the turn twice.
+
+    A failure is logged at ERROR (Sentry, stderr and Logfire) with users.id
+    (user_db_id) and the error's type only: never the prompt, the answer or
+    the User-Id header value, and no traceback, whose frames hold them.
+    """
+    try:
+        # Starlette cancels through an anyio scope, so the shield is anyio's. The
+        # deadline is asyncio's: it cancels once, so SQLAlchemy can still close a
+        # connection it interrupted, where anyio's would cancel that cleanup too.
+        with anyio.CancelScope(shield=True):
+            async with asyncio.timeout(SAVE_TURN_TIMEOUT_S):
+                async with async_session() as session:
+                    await save_turn(session, agent_message, outgoing, incoming)
+    except Exception as exc:  # noqa: BLE001 - logged below, without the traceback on purpose
+        error_type = _error_type(exc)
+        logger.error("Chat turn answered but not saved (users.id %s): %s", user_db_id, error_type)
+        logfire.error(
+            "Chat turn answered but not saved (users.id {user_db_id}): {error_type}",
+            user_db_id=user_db_id,
+            error_type=error_type,
+        )
+        return False
+    return True
 
 
 async def _get_user_geo_data(
@@ -221,11 +274,11 @@ async def post_chat(
             city=geo_data["city"],
         )
 
-        async with async_session() as session:
-            await save_turn(session, agent_message, outgoing, incoming)
-        # Only after the commit, so the admin feed never shows a turn that was rolled back.
-        publish_message_created(outgoing)
-        publish_message_created(incoming)
+        # The client has the whole answer, so the stream ends normally either way.
+        if await _save_answered_turn(user.id, agent_message, outgoing, incoming):
+            # Only after the commit, so the admin feed never shows a turn that was rolled back.
+            publish_message_created(outgoing)
+            publish_message_created(incoming)
 
     return StreamingResponse(
         stream_messages(),

@@ -11,10 +11,12 @@ Each test creates the chat tables in a schema of its own and drops it afterwards
 """
 
 import asyncio
+import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
 
+import anyio
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -23,6 +25,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from modules.chats import routers
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
 from modules.chats.services import save_turn
 from modules.users.models import User
@@ -164,3 +167,58 @@ async def test_save_turn_stores_nothing_when_an_insert_fails(session_factory):
     async with session_factory() as session:
         assert await count(session, AgentMessage) == 0
         assert await count(session, Message) == 0
+
+
+async def lock_messages(session: AsyncSession) -> None:
+    """Hold a lock that makes inserts into messages wait until the session commits."""
+    await session.exec(text("LOCK TABLE messages IN EXCLUSIVE MODE"))
+
+
+async def test_an_answered_turn_is_saved_when_the_client_leaves_during_the_save(
+    session_factory, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(routers, "async_session", session_factory)
+    turn = await new_turn(session_factory)
+    stream = anyio.CancelScope()
+    results = []
+
+    async def respond() -> None:
+        with stream:
+            results.append(await routers._save_answered_turn(1, *turn))
+
+    async with session_factory() as blocker:
+        await lock_messages(blocker)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(respond)
+            await anyio.sleep(0.3)  # the save has inserted the agent message and waits
+            stream.cancel()  # the client disconnects
+            await anyio.sleep(0.1)
+            await blocker.commit()
+
+    assert results == [True]
+    async with session_factory() as session:
+        assert await count(session, AgentMessage) == 1
+        assert await count(session, Message) == 2
+
+
+async def test_a_save_that_runs_out_of_time_stores_nothing(
+    session_factory, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setattr(routers, "async_session", session_factory)
+    monkeypatch.setattr(routers, "SAVE_TURN_TIMEOUT_S", 0.3)
+
+    async with session_factory() as blocker:
+        await lock_messages(blocker)
+        with caplog.at_level(logging.WARNING):
+            saved = await routers._save_answered_turn(1, *await new_turn(session_factory))
+        await blocker.commit()
+
+    assert saved is False
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("ERROR", "Chat turn answered but not saved (users.id 1): TimeoutError")
+    ]
+    async with session_factory() as session:
+        assert await count(session, AgentMessage) == 0
+        assert await count(session, Message) == 0
+    # The pool is still usable after the cancelled save.
+    assert await routers._save_answered_turn(1, *await new_turn(session_factory)) is True
