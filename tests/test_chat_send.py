@@ -8,10 +8,12 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from sqlmodel import SQLModel
 
 from modules.agent.agent import agent
 from modules.agent.models import AgentModelConfig
 from modules.chats import routers
+from modules.chats.models import Message, MessageDirectionEnum
 from modules.chats.routers import router as chats_router
 from modules.users.models import User
 from modules.utils.database import get_session
@@ -47,6 +49,11 @@ def db(session_tracker) -> Iterator[SimpleNamespace]:
         user.id = 2
         return user, True
 
+    async def save_turn(_session, *rows: SQLModel) -> None:
+        # The database gives the agent message, outgoing and incoming rows these ids.
+        for row_id, row in enumerate(rows, start=10):
+            row.id = row_id
+
     with (
         patch.object(routers, "async_session", new_session),
         patch.object(routers, "get_user_by_username", new_callable=AsyncMock) as get_user,
@@ -62,17 +69,23 @@ def db(session_tracker) -> Iterator[SimpleNamespace]:
             new_callable=AsyncMock,
             return_value=AgentModelConfig(model="test"),
         ),
-        patch.object(routers, "add_agent_message", new_callable=AsyncMock) as add_agent_message,
-        patch.object(routers, "add_message", new_callable=AsyncMock) as add_message,
+        patch.object(
+            routers, "save_turn", new_callable=AsyncMock, side_effect=save_turn
+        ) as saved_turn,
     ):
         get_user.return_value = EXISTING_USER
         yield SimpleNamespace(
             history_queries=history_queries,
             get_user=get_user,
             create_user=create,
-            add_agent_message=add_agent_message,
-            add_message=add_message,
+            save_turn=saved_turn,
         )
+
+
+def saved_messages(db: SimpleNamespace) -> list[Message]:
+    """The outgoing and incoming messages the endpoint passed to save_turn."""
+    _session, _agent_message, outgoing, incoming = db.save_turn.await_args.args
+    return [outgoing, incoming]
 
 
 @pytest.fixture
@@ -161,10 +174,11 @@ async def test_send_holds_no_session_while_the_model_streams(
     assert len(db.history_queries) == 1
     assert "ORDER BY agent_messages.id" in db.history_queries[0]
 
-    db.add_agent_message.assert_awaited_once()
-    saved = [call.args[1] for call in db.add_message.await_args_list]
+    db.save_turn.assert_awaited_once()
+    agent_message = db.save_turn.await_args.args[1]
+    saved = saved_messages(db)
     assert [m.message for m in saved] == ["What are your hobbies?", reply]
-    assert {m.user_id for m in saved} == {1 if user_exists else 2}
+    assert {m.user_id for m in [agent_message, *saved]} == {1 if user_exists else 2}
 
 
 async def say_hello(_messages, _info: AgentInfo) -> AsyncIterator[str]:
@@ -189,9 +203,7 @@ async def test_send_clips_the_user_agent_and_ip_to_their_columns(
 
     expected_user_agent = user_agent.decode("latin-1")[:500]
     user = db.create_user.call_args.args[1]
-    saved = [call.args[1] for call in db.add_message.await_args_list]
-    assert len(saved) == 2
-    for row in [user, *saved]:
+    for row in [user, *saved_messages(db)]:
         assert row.user_agent == expected_user_agent
         assert row.ip_address == "1" * 45
 
@@ -218,5 +230,32 @@ async def test_send_publishes_user_created_only_for_the_request_that_created_the
 
     assert lines[-1]["content"] == "Hello."
     assert publish_user_created.call_count == (1 if created else 0)
-    saved = [call.args[1] for call in db.add_message.await_args_list]
-    assert {m.user_id for m in saved} == {7}
+    assert {m.user_id for m in saved_messages(db)} == {7}
+
+
+async def test_send_publishes_the_messages_after_the_turn_is_saved(
+    client: AsyncClient, db: SimpleNamespace, system_prompt: str, kb_search: AsyncMock
+):
+    events = []
+    save = db.save_turn.side_effect
+
+    async def record_save(*args) -> None:
+        await save(*args)
+        events.append("saved")
+
+    db.save_turn.side_effect = record_save
+
+    def record_publish(message: Message) -> None:
+        events.append((message.direction, message.id, message.message))
+
+    with (
+        patch.object(routers, "publish_message_created", side_effect=record_publish),
+        agent.override(model=FunctionModel(stream_function=say_hello)),
+    ):
+        await send(client, "Hi")
+
+    assert events == [
+        "saved",
+        (MessageDirectionEnum.outgoing, 11, "Hi"),
+        (MessageDirectionEnum.incoming, 12, "Hello."),
+    ]

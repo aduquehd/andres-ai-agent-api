@@ -24,6 +24,7 @@ from sqlmodel import SQLModel, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
+from modules.chats.services import save_turn
 from modules.users.models import User
 from modules.users.services import create_user_if_absent
 from modules.utils.request import IP_ADDRESS_MAX, USER_AGENT_MAX, clip
@@ -115,3 +116,51 @@ async def test_create_user_if_absent_returns_the_existing_row(session_factory):
     assert again.id == first.id
     assert again.browser_id == "browser-1"
     assert first.created_at is not None
+
+
+async def new_turn(session_factory, **incoming_fields) -> tuple[AgentMessage, Message, Message]:
+    async with session_factory() as session:
+        user, _created = await create_user_if_absent(
+            session, User(username="user-1", browser_id="browser-1")
+        )
+    return (
+        AgentMessage(user_id=user.id, message_list="[]"),
+        message(user.id),
+        Message(
+            message="Hello.",
+            direction=MessageDirectionEnum.incoming,
+            user_id=user.id,
+            **incoming_fields,
+        ),
+    )
+
+
+async def test_save_turn_stores_the_three_rows_in_order(session_factory):
+    agent_message, outgoing, incoming = await new_turn(session_factory)
+
+    async with session_factory() as session:
+        await save_turn(session, agent_message, outgoing, incoming)
+
+    # The ids are loaded for the admin feed without another query.
+    assert agent_message.id is not None
+    assert outgoing.id < incoming.id
+    async with session_factory() as session:
+        assert await count(session, AgentMessage) == 1
+        stored = (await session.exec(select(Message).order_by(Message.id))).all()
+    assert [(m.id, m.direction) for m in stored] == [
+        (outgoing.id, MessageDirectionEnum.outgoing),
+        (incoming.id, MessageDirectionEnum.incoming),
+    ]
+
+
+async def test_save_turn_stores_nothing_when_an_insert_fails(session_factory):
+    # The last of the three inserts fails: the user agent is too long for its column.
+    agent_message, outgoing, incoming = await new_turn(session_factory, user_agent="a" * 501)
+
+    async with session_factory() as session:
+        with pytest.raises(DBAPIError, match="value too long"):
+            await save_turn(session, agent_message, outgoing, incoming)
+
+    async with session_factory() as session:
+        assert await count(session, AgentMessage) == 0
+        assert await count(session, Message) == 0

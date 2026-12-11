@@ -13,7 +13,7 @@ from modules.admin.realtime import publish_message_created, publish_user_created
 from modules.agent.agent import agent
 from modules.agent.services import build_model_settings, get_agent_model_config
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
-from modules.chats.services import add_agent_message, add_message, get_agent_messages
+from modules.chats.services import get_agent_messages, save_turn
 from modules.chats.stream import iter_streamed_text
 from modules.chats.utils.geo import backfill_user_and_messages_geo
 from modules.users.models import User
@@ -222,11 +222,10 @@ async def post_chat(
         )
 
         async with async_session() as session:
-            await add_agent_message(session, agent_message)
-            await add_message(session, outgoing)
-            publish_message_created(outgoing)
-            await add_message(session, incoming)
-            publish_message_created(incoming)
+            await save_turn(session, agent_message, outgoing, incoming)
+        # Only after the commit, so the admin feed never shows a turn that was rolled back.
+        publish_message_created(outgoing)
+        publish_message_created(incoming)
 
     return StreamingResponse(
         stream_messages(),
