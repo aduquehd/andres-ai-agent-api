@@ -47,6 +47,15 @@ docker run -d --rm --name api-test-redis -p 127.0.0.1:6390:6379 redis:7
 TEST_REDIS_URL=redis://127.0.0.1:6390/0 uv run pytest
 docker rm -f api-test-redis
 
+# Tests that need Postgres (the chat writes) are skipped unless
+# TEST_DATABASE_URL names a disposable database; each test creates and drops a
+# schema of its own. CI runs them, and the Redis ones, against service containers.
+docker run -d --rm --name api-test-db --tmpfs /var/lib/postgresql/data \
+  -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=chat_test \
+  -p 127.0.0.1:55491:5432 pgvector/pgvector:pg17
+TEST_DATABASE_URL=postgresql+asyncpg://test:test@127.0.0.1:55491/chat_test uv run pytest
+docker rm -f api-test-db
+
 # Check compose/prod/Caddyfile: caddy validate, plus a forged-header test
 # through Caddy (needs Docker)
 scripts/check-caddy.sh
