@@ -1,10 +1,11 @@
 """Logfire/OpenTelemetry setup that keeps query strings out of traces and logs.
 
 The admin list routes take a ``q=`` search text that can be personal data, so no
-query string is exported: not in span attributes, span messages or the console.
-Paths and routes are kept.
+query string is exported: not in span attributes, span messages, the console or
+the uvicorn access log. Paths and routes are kept.
 """
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -88,3 +89,34 @@ def configure_telemetry(
         server_request_hook=strip_query_attributes,
     )
     return instance
+
+
+class StripQueryLogFilter(logging.Filter):
+    """Cuts the query string off the request path in uvicorn's log records.
+
+    The access line (``"GET /path?query HTTP/1.1" 200``) and the WebSocket
+    accept/reject lines pass the path with its query as a ``%s`` argument.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and any(_is_path_with_query(a) for a in args):
+            record.args = tuple(_without_query(a) if _is_path_with_query(a) else a for a in args)
+        return True
+
+
+def _is_path_with_query(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("/") and "?" in value
+
+
+_LOG_FILTER = StripQueryLogFilter()
+
+
+def strip_query_from_server_logs() -> None:
+    """Install the filter on uvicorn's access and error loggers.
+
+    Uvicorn configures its loggers before it imports the app and does not
+    remove filters, so calling this at import time is enough.
+    """
+    for name in ("uvicorn.access", "uvicorn.error"):
+        logging.getLogger(name).addFilter(_LOG_FILTER)

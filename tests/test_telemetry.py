@@ -1,16 +1,22 @@
+import asyncio
 import json
+import logging
+from collections.abc import Iterator
 from types import SimpleNamespace
 
-from fastapi import FastAPI
+import pytest
+import uvicorn
+from fastapi import FastAPI, WebSocket
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from websockets.asyncio.client import connect
 
 from modules.admin.auth import require_admin
 from modules.admin.routers import router as admin_router
 from modules.utils.database import get_session
-from modules.utils.telemetry import StripQueryProcessor
+from modules.utils.telemetry import StripQueryProcessor, strip_query_from_server_logs
 
 
 SEARCH = "needle-xyz"
@@ -84,3 +90,55 @@ def test_processor_strips_queries_from_url_and_http_attributes():
         "http.route": "/v1/items",
         "note": "unrelated?text",
     }
+
+
+@pytest.fixture
+def uvicorn_loggers() -> Iterator[None]:
+    yield
+    # Uvicorn bound its handlers to this test's captured stdout and stderr.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        logger = logging.getLogger(name)
+        logger.handlers.clear()
+        logger.filters.clear()
+
+
+async def test_uvicorn_logs_request_paths_without_their_query(capsys, uvicorn_loggers):
+    app = FastAPI()
+
+    @app.get("/health")
+    async def health() -> dict:
+        return {"status": "ok"}
+
+    @app.websocket("/ws")
+    async def ws(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    def load_app() -> FastAPI:
+        # What importing main does; uvicorn has configured its logging by then.
+        strip_query_from_server_logs()
+        return app
+
+    # Uvicorn's default logging: access lines to stdout, the rest to stderr.
+    server = uvicorn.Server(
+        uvicorn.Config(load_app, factory=True, host="127.0.0.1", port=0, lifespan="off")
+    )
+    serving = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(5):
+            while not server.started:
+                await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            response = await client.get("/health", params={"q": SEARCH})
+        assert response.status_code == 200
+        async with connect(f"ws://127.0.0.1:{port}/ws?q={SEARCH}") as websocket:
+            await websocket.wait_closed()
+    finally:
+        server.should_exit = True
+        await serving
+
+    printed = capsys.readouterr()
+    assert '"GET /health HTTP/1.1" 200' in printed.out
+    assert '"WebSocket /ws" [accepted]' in printed.err
+    assert SEARCH not in printed.out + printed.err
