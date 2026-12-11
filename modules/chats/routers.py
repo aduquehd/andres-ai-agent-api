@@ -23,7 +23,14 @@ from modules.utils.auth import get_user_id_from_auth_header
 from modules.utils.database import async_session, get_session
 from modules.utils.geo import get_geographic_data
 from modules.utils.rate_limit import RateLimiter, get_client_ip_identifier
-from modules.utils.request import get_browser_id, get_client_ip, get_user_agent
+from modules.utils.request import (
+    IP_ADDRESS_MAX,
+    USER_AGENT_MAX,
+    clip,
+    get_browser_id,
+    get_client_ip,
+    get_user_agent,
+)
 
 
 router = APIRouter()
@@ -102,8 +109,9 @@ async def post_chat(
     now = datetime.now(UTC)
     start_time = time.time()
 
-    client_ip = get_client_ip(request)
-    user_agent = get_user_agent(request)
+    # Clipped to the columns they are stored in, on the user and on both messages.
+    client_ip = clip(get_client_ip(request), IP_ADDRESS_MAX)
+    user_agent = clip(get_user_agent(request), USER_AGENT_MAX)
     browser_id = get_browser_id(request)
 
     geo_data = await _get_user_geo_data(user, client_ip, background_tasks)

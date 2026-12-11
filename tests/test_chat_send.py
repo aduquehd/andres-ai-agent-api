@@ -91,11 +91,11 @@ async def client(session_tracker, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         yield c
 
 
-async def send(client: AsyncClient, prompt: str) -> list[dict]:
+async def send(client: AsyncClient, prompt: str, **headers: str | bytes) -> list[dict]:
     response = await client.post(
         "/api/chats/send",
         data={"prompt": prompt},
-        headers={"Authorization": "User-Id user-1", "X-Browser-Id": "browser-1"},
+        headers={"Authorization": "User-Id user-1", "X-Browser-Id": "browser-1", **headers},
     )
     assert response.status_code == 200, response.text
     return [json.loads(line) for line in response.text.splitlines() if line]
@@ -160,3 +160,32 @@ async def test_send_holds_no_session_while_the_model_streams(
     saved = [call.args[1] for call in db.add_message.await_args_list]
     assert [m.message for m in saved] == ["What are your hobbies?", reply]
     assert {m.user_id for m in saved} == {1 if user_exists else 2}
+
+
+async def say_hello(_messages, _info: AgentInfo) -> AsyncIterator[str]:
+    yield "Hello."
+
+
+@pytest.mark.parametrize(
+    "user_agent",
+    # Starlette decodes header bytes as Latin-1, so b"\xe9" arrives as one "é".
+    [b"a" * 600, b"\xe9" * 501],
+)
+async def test_send_clips_the_user_agent_and_ip_to_their_columns(
+    client: AsyncClient,
+    db: SimpleNamespace,
+    system_prompt: str,
+    kb_search: AsyncMock,
+    user_agent: bytes,
+):
+    db.get_user.return_value = None
+    with agent.override(model=FunctionModel(stream_function=say_hello)):
+        await send(client, "Hi", **{"User-Agent": user_agent, "X-Forwarded-For": "1" * 60})
+
+    expected_user_agent = user_agent.decode("latin-1")[:500]
+    user = db.create_user.call_args.args[1]
+    saved = [call.args[1] for call in db.add_message.await_args_list]
+    assert len(saved) == 2
+    for row in [user, *saved]:
+        assert row.user_agent == expected_user_agent
+        assert row.ip_address == "1" * 45
