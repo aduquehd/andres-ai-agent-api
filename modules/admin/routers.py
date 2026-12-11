@@ -131,7 +131,18 @@ async def admin_ws(websocket: WebSocket) -> None:
     Authentication reuses the admin JWT cookie (``admin_session``). The browser
     sends the cookie automatically on the WebSocket handshake when the cookie's
     SameSite policy allows it (set to ``None`` in :func:`login`).
+
+    Because a browser sends that cookie whichever site opens the socket, the
+    handshake's Origin, when present, must exactly match one of
+    ``FRONTEND_ORIGINS`` (the CORS list). A handshake without an Origin does
+    not come from a web page, and still needs the cookie.
     """
+    origins = websocket.headers.getlist("origin")
+    if len(origins) > 1 or (origins and origins[0] not in settings.frontend_origins_list):
+        # Closing before accepting refuses the handshake with HTTP 403.
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     token = websocket.cookies.get(ADMIN_COOKIE_NAME)
     if not token:
         await websocket.close(code=WS_AUTH_REQUIRED)
