@@ -432,12 +432,16 @@ async def test_a_save_that_runs_out_of_time_still_closes_its_session(
     assert closed == [True]
 
 
+# save_fails: the error the save raises quotes the prompt and the User-Id value,
+# and the "not saved" log line must still carry neither.
+@pytest.mark.parametrize("save_fails", [False, True])
 async def test_send_exports_neither_the_user_id_value_nor_the_prompt(
     db: SimpleNamespace,
     system_prompt: str,
     kb_search: AsyncMock,
     instrument,
     monkeypatch: pytest.MonkeyPatch,
+    save_fails: bool,
 ):
     async def allow(_self, request: Request) -> None:
         return None
@@ -454,6 +458,15 @@ async def test_send_exports_neither_the_user_id_value_nor_the_prompt(
     async def answer(_messages, _info: AgentInfo) -> AsyncIterator[str]:
         yield "I play guitar."
 
+    async def fail(*_args) -> None:
+        try:
+            raise StringDataRightTruncationError(f"row ({prompt}, {user_id_value})")
+        except StringDataRightTruncationError as cause:
+            raise RuntimeError(f"INSERT failed for {prompt} from {user_id_value}") from cause
+
+    if save_fails:
+        db.save_turn.side_effect = fail
+
     with agent.override(model=FunctionModel(stream_function=answer)):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(
@@ -465,6 +478,11 @@ async def test_send_exports_neither_the_user_id_value_nor_the_prompt(
 
     # The Asking line names the user by users.id.
     assert "Asking from user 1" in telemetry.console.getvalue()
+    if save_fails:
+        assert (
+            "Chat turn answered but not saved (users.id 1): "
+            "RuntimeError (StringDataRightTruncationError)"
+        ) in telemetry.console.getvalue()
     output = telemetry.output()
     assert user_id_value not in output
     assert "prompt-needle" not in output
