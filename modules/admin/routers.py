@@ -33,6 +33,12 @@ from modules.admin.auth import (
     require_admin,
     verify_admin_credentials,
 )
+from modules.admin.login_limit import (
+    GLOBAL_BUCKET,
+    LOGIN_FAIL_GLOBAL,
+    limit_login_per_ip,
+    reserve,
+)
 from modules.admin.realtime import broadcaster
 from modules.agent.agent import DEFAULT_MAX_TOKENS, agent
 from modules.agent.models import AgentContext, AgentModelConfig
@@ -71,13 +77,18 @@ class MeResponse(BaseModel):
     username: str
 
 
-@router.post("/login")
+@router.post("/login", dependencies=[Depends(limit_login_per_ip)])
 async def login(payload: LoginPayload, response: Response) -> MeResponse:
+    # Count this attempt as a failure before checking it, and take it back only
+    # if the credentials are right: concurrent attempts each need a free place
+    # in the global cap, so no more guesses are checked than it allows.
+    failure = await reserve(LOGIN_FAIL_GLOBAL, GLOBAL_BUCKET)
     if not verify_admin_credentials(payload.username, payload.password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
         )
+    await failure.release()
     token = create_admin_token(payload.username)
     response.set_cookie(
         key=ADMIN_COOKIE_NAME,
