@@ -136,7 +136,8 @@ async def post_chat(
             + b"\n"
         )
 
-        logfire.info('Asking "{question}" from user {user_id}', question=prompt, user_id=user_id)
+        # users.id: the User-Id header value stays out of logs and traces.
+        logfire.info("Asking from user {user_id}", user_id=user.id)
 
         async with async_session() as session:
             # Oldest first: the model needs each tool call before its result.

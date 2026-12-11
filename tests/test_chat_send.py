@@ -160,3 +160,41 @@ async def test_send_holds_no_session_while_the_model_streams(
     saved = [call.args[1] for call in db.add_message.await_args_list]
     assert [m.message for m in saved] == ["What are your hobbies?", reply]
     assert {m.user_id for m in saved} == {1 if user_exists else 2}
+
+
+async def test_send_exports_neither_the_user_id_value_nor_the_prompt(
+    db: SimpleNamespace,
+    system_prompt: str,
+    kb_search: AsyncMock,
+    instrument,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def allow(_self, request: Request) -> None:
+        return None
+
+    monkeypatch.setattr(RateLimiter, "__call__", allow)
+    app = FastAPI()
+    app.include_router(chats_router, prefix="/api/chats")
+    telemetry = instrument(app)
+    monkeypatch.setattr(routers, "logfire", telemetry.logfire)
+
+    user_id_value = "5f0c6a1e-user-id-value"
+    prompt = "a prompt-needle about hobbies"
+
+    async def answer(_messages, _info: AgentInfo) -> AsyncIterator[str]:
+        yield "I play guitar."
+
+    with agent.override(model=FunctionModel(stream_function=answer)):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                "/api/chats/send",
+                data={"prompt": prompt},
+                headers={"Authorization": f"User-Id {user_id_value}", "X-Browser-Id": "b-1"},
+            )
+    assert response.status_code == 200, response.text
+
+    # The Asking line names the user by users.id.
+    assert "Asking from user 1" in telemetry.console.getvalue()
+    output = telemetry.output()
+    assert user_id_value not in output
+    assert "prompt-needle" not in output
