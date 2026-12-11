@@ -10,7 +10,7 @@ FastAPI backend for the AndresAI chat assistant. Provides streaming chat endpoin
 
 - **Backend**: FastAPI, SQLModel, Pydantic AI
 - **Database**: PostgreSQL with pgvector extension
-- **Cache/Rate Limiting**: Redis with pyrate-limiter (per-IP buckets, see `modules/utils/rate_limit.py`)
+- **Cache/Rate Limiting**: Redis with pyrate-limiter (per-IP buckets, see `modules/utils/rate_limit.py`); the admin login's limits are in `modules/admin/login_limit.py`
 - **Containerization**: Docker Compose
 - **Package Manager**: uv (Python)
 - **Code Quality**: Ruff for linting/formatting
@@ -40,6 +40,16 @@ uv run ruff format .
 
 # Unit tests (no live LLM calls)
 uv run pytest
+
+# Tests that need Redis (the admin login limits) are skipped unless
+# TEST_REDIS_URL points at a disposable Redis, which they write to:
+docker run -d --rm --name api-test-redis -p 127.0.0.1:6390:6379 redis:7
+TEST_REDIS_URL=redis://127.0.0.1:6390/0 uv run pytest
+docker rm -f api-test-redis
+
+# Check compose/prod/Caddyfile: caddy validate, plus a forged-header test
+# through Caddy (needs Docker)
+scripts/check-caddy.sh
 
 # API base URL (local): http://localhost:8000
 ```
@@ -134,7 +144,7 @@ Auth: `Authorization: User-Id <uuid>` and `X-Browser-Id: <uuid>` headers (CORS a
 
 ### Admin API (consumed by the Next.js admin at `/admin`)
 
-- `POST /api/admin/login` — username/password → sets httpOnly JWT cookie
+- `POST /api/admin/login` — username/password → sets httpOnly JWT cookie. Rate limits (fail closed, 503 without Redis): 10/15 min/IP (IPv6 per /64), and 50 failed logins/hour across all IPs; over either, 429 with `Retry-After`. While the global cap is full the admin is locked out too; delete `rl:v1:admin_login_fail_global:all` in Redis to unlock early.
 - `POST /api/admin/logout` — clears cookie
 - `GET /api/admin/me` — returns current admin session info
 - `GET/POST/PATCH/DELETE /api/admin/users`

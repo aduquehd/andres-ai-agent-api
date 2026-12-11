@@ -213,7 +213,8 @@ Unknown UUIDs are auto-registered on first message; geo data is derived from the
 1. `POST /api/admin/login` with username/password (constant-time comparison against `ADMIN_USER`/`ADMIN_PASSWORD`).
 2. The API sets an `admin_session` httpOnly cookie containing an HS256 JWT (12 h TTL), signed with `FASTAPI_ADMIN_SECRET_KEY`.
 3. The cookie uses `SameSite=None; Secure` so it survives the cross-origin flow from the Vercel-hosted admin UI.
-4. All `/api/admin/*` endpoints require the cookie; the **WebSocket** at `/api/admin/ws` authenticates the same way — the browser sends the cookie on the handshake, and unauthenticated connections are closed with code `4401`.
+4. All `/api/admin/*` endpoints require the cookie; the **WebSocket** at `/api/admin/ws` authenticates the same way — the browser sends the cookie on the handshake, and unauthenticated connections are closed with code `4401`. A handshake whose `Origin` is not exactly one of `FRONTEND_ORIGINS` is refused with 403; one without an `Origin` (not from a web page) still needs the cookie.
+5. Logins are rate-limited (see [Rate limiting](#-rate-limiting)).
 
 CORS is restricted to the origins in `FRONTEND_ORIGINS`, with credentials allowed.
 
@@ -232,7 +233,7 @@ CORS is restricted to the origins in `FRONTEND_ORIGINS`, with credentials allowe
 
 | Method | Path                | Description                                   |
 |--------|---------------------|-----------------------------------------------|
-| `POST` | `/api/admin/login`  | Username/password → sets httpOnly JWT cookie  |
+| `POST` | `/api/admin/login`  | Username/password → sets httpOnly JWT cookie (rate-limited) |
 | `POST` | `/api/admin/logout` | Clears the JWT cookie                         |
 | `GET`  | `/api/admin/me`     | Returns current admin session info            |
 | `WS`   | `/api/admin/ws`     | Real-time event stream (auth via JWT cookie)  |
@@ -259,7 +260,16 @@ CORS is restricted to the origins in `FRONTEND_ORIGINS`, with credentials allowe
 
 ## 🚦 Rate limiting
 
-Redis-backed, per-IP, with CloudFlare/proxy `X-Forwarded-For` support. Limits reset automatically; clients get **HTTP 429** with a `Retry-After` header. No extra config needed — uses the Redis settings from `.env`.
+Redis-backed and per client IP. Limits reset automatically; clients over a limit get **HTTP 429**. No extra config needed — uses the Redis settings from `.env`.
+
+The client IP is the `CF-Connecting-IP` header, which Caddy sets to the address it derived: Cloudflare's value on requests from Cloudflare's published edge ranges (listed in `compose/prod/Caddyfile`), the connecting peer otherwise. `X-Forwarded-For` and `X-Real-IP` are not read.
+
+The admin login has its own limits, which answer 429 with a `Retry-After` header:
+
+- 10 attempts per 15 minutes per IP (IPv6 per /64), whatever their outcome;
+- 50 failed logins per hour across all IPs. While this cap is full every login is refused, the admin's included; delete the `rl:v1:admin_login_fail_global:all` key in Redis to unlock it early.
+
+They fail closed: if Redis is unavailable the login answers 503 with `Retry-After: 30`.
 
 ## 🏗️ Architecture
 
@@ -360,7 +370,9 @@ Deployment is automated. Every push to `main` triggers
 1. runs `ruff check`, `ruff format --check` and `pytest`;
 2. builds `compose/prod/Dockerfile` and pushes it to ECR tagged `sha-<commit>`;
 3. runs `scripts/deploy.sh` on the EC2 host via AWS SSM, which pulls that exact
-   image, applies Alembic migrations, and restarts the stack.
+   image, applies Alembic migrations, restarts the stack, and loads the
+   commit's `compose/prod/Caddyfile` into the running Caddy (after validating it
+   before anything changes).
 
 The server holds no AWS keys and GitHub holds no SSH keys: both sides
 authenticate with short-lived credentials (GitHub OIDC into an IAM role, and an

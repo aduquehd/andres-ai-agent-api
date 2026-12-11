@@ -28,6 +28,11 @@ docker pull "$ECR_IMAGE"
 
 COMPOSE="docker compose -f docker-compose.prod.yml"
 
+# Check the Caddyfile this deploy ships, with the image that runs it, before
+# anything changes: it is loaded into the running Caddy at the end. A fresh
+# container mounts the file as it is on disk now.
+$COMPOSE run --rm --no-deps -T caddy caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+
 # Bring dependencies to the current config and wait for the db healthcheck
 # before migrating. Without this, `compose run` evaluates backend's
 # service_healthy condition against a db container that may predate the
@@ -45,6 +50,14 @@ $COMPOSE up -d --remove-orphans
 # sha-tagged image behind. Images backing a running container are never removed.
 echo "$ECR_IMAGE" > .deployed-image
 docker image prune -af --filter "until=168h" >/dev/null
+
+# `up` leaves a running Caddy on the config it started with, so load this
+# commit's Caddyfile into it; an unchanged config is a no-op. The file goes in
+# on stdin because the container's single-file bind mount can keep showing the
+# previous version after git replaces the file on disk. One retry covers a
+# Caddy that `up` has only just started; a second failure fails the deploy.
+CADDY_RELOAD="$COMPOSE exec -T caddy caddy reload --adapter caddyfile --config /dev/stdin"
+$CADDY_RELOAD <compose/prod/Caddyfile || { sleep 5; $CADDY_RELOAD <compose/prod/Caddyfile; }
 
 echo "--- deployed: $ECR_IMAGE"
 $COMPOSE ps

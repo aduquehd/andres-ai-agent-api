@@ -160,3 +160,34 @@ async def test_send_holds_no_session_while_the_model_streams(
     saved = [call.args[1] for call in db.add_message.await_args_list]
     assert [m.message for m in saved] == ["What are your hobbies?", reply]
     assert {m.user_id for m in saved} == {1 if user_exists else 2}
+
+
+@pytest.mark.parametrize(
+    ("headers", "stored_ip"),
+    [
+        # Forwarding headers a client can set itself are not believed.
+        ({"X-Forwarded-For": "203.0.113.8", "X-Real-IP": "203.0.113.9"}, "127.0.0.1"),
+        # CF-Connecting-IP is the address Caddy sets in front of the app.
+        ({"CF-Connecting-IP": "192.0.2.10", "X-Forwarded-For": "203.0.113.8"}, "192.0.2.10"),
+    ],
+)
+async def test_send_stores_the_client_ip_caddy_derived(
+    client: AsyncClient,
+    db: SimpleNamespace,
+    system_prompt: str,
+    headers: dict[str, str],
+    stored_ip: str,
+):
+    async def answer(_messages, _info: AgentInfo) -> AsyncIterator[str]:
+        yield "Hello."
+
+    with agent.override(model=FunctionModel(stream_function=answer)):
+        response = await client.post(
+            "/api/chats/send",
+            data={"prompt": "Hi"},
+            headers={"Authorization": "User-Id user-1", "X-Browser-Id": "browser-1", **headers},
+        )
+    assert response.status_code == 200, response.text
+
+    saved = [call.args[1] for call in db.add_message.await_args_list]
+    assert [m.ip_address for m in saved] == [stored_ip, stored_ip]

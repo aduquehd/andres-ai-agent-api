@@ -32,6 +32,19 @@ jobs:
     runs-on: ubuntu-latest
     # A rollback redeploys an image that already passed these checks.
     if: inputs.image_tag == ''
+    # A disposable Redis for the tests that need one (the admin login limits).
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v7
       # setup-uv stopped publishing floating major tags after v7, so this is

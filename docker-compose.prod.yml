@@ -9,7 +9,11 @@ services:
     container_name: andres-ai-agent_backend
     restart: unless-stopped
     env_file: .env
-    command: uv run uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'
+    # Forwarding headers are believed only from private addresses (Caddy on the
+    # compose network), so uvicorn's client is the rightmost hop: the address
+    # Caddy saw, never an entry a client wrote. The app's own client IP comes
+    # from CF-Connecting-IP (modules/utils/request.py).
+    command: uv run uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
     depends_on:
       db:
         condition: service_healthy
