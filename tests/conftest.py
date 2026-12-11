@@ -1,10 +1,19 @@
+import io
+import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from typing import Self
 from unittest.mock import AsyncMock, patch
 
+import logfire
 import pytest
+from fastapi import FastAPI
+from logfire.testing import TestExporter
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic_ai import models
+
+from modules.utils.telemetry import configure_telemetry
 
 
 os.environ.setdefault(
@@ -74,3 +83,46 @@ def kb_search() -> Iterator[AsyncMock]:
     ):
         search.return_value = []
         yield search
+
+
+@dataclass
+class Telemetry:
+    """What a Logfire instance set up like production's exported and printed."""
+
+    logfire: logfire.Logfire
+    exporter: TestExporter = field(default_factory=TestExporter)
+    console: io.StringIO = field(default_factory=io.StringIO)
+
+    def spans(self) -> list[dict]:
+        """Every exported span, pending spans included, without the resource."""
+        return [
+            {
+                "name": span.name,
+                "attributes": dict(span.attributes or {}),
+                "events": [(event.name, dict(event.attributes or {})) for event in span.events],
+                "status": span.status.description,
+            }
+            for span in self.exporter.exported_spans
+        ]
+
+    def output(self) -> str:
+        """The exported spans and the console output, as text."""
+        return json.dumps(self.spans(), default=str) + "\n" + self.console.getvalue()
+
+
+@pytest.fixture
+def instrument() -> Callable[[FastAPI], Telemetry]:
+    """Instrument an app with production's telemetry setup, capturing its output."""
+
+    def instrument(app: FastAPI) -> Telemetry:
+        exporter, console = TestExporter(), io.StringIO()
+        instance = configure_telemetry(
+            app,
+            span_processors=[SimpleSpanProcessor(exporter)],
+            local=True,
+            send_to_logfire=False,
+            console=logfire.ConsoleOptions(output=console, colors="never"),
+        )
+        return Telemetry(instance, exporter, console)
+
+    return instrument

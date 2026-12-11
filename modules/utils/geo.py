@@ -77,8 +77,13 @@ async def _fetch_from_ipquery(ip: str) -> dict[str, str | None]:
             response = await client.get(url, params={"format": "json"})
             response.raise_for_status()
             data = response.json()
+    # httpx's messages quote the request URL with its query; log the status or
+    # the error type instead.
+    except httpx.HTTPStatusError as exc:
+        logger.warning("ipquery.io lookup failed: HTTP %s", exc.response.status_code)
+        return dict(EMPTY_GEO)
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("ipquery.io lookup failed for %s: %s", ip, exc)
+        logger.warning("ipquery.io lookup failed: %s", type(exc).__name__)
         return dict(EMPTY_GEO)
 
     location = data.get("location") or {}
