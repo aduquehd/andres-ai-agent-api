@@ -9,6 +9,7 @@ from modules.admin.routers import router as admin_router
 from modules.chats.routers import router as chats_router
 from modules.utils.redis import close_redis, init_redis
 from modules.utils.sentry import init_sentry
+from modules.utils.telemetry import configure_telemetry
 
 
 # Initialize Sentry before creating the FastAPI app
@@ -35,8 +36,7 @@ app.add_middleware(
 app.include_router(chats_router, prefix="/api/chats")
 app.include_router(admin_router)
 
-logfire.configure(send_to_logfire="if-token-present")
-logfire.instrument_fastapi(app)
+configure_telemetry(app)
 logfire.instrument_asyncpg()
 
 
