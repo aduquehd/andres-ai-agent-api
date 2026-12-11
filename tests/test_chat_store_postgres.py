@@ -10,6 +10,7 @@ Skipped unless TEST_DATABASE_URL names a database you can throw away, e.g.:
 Each test creates the chat tables in a schema of its own and drops it afterwards.
 """
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -24,6 +25,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
 from modules.users.models import User
+from modules.users.services import create_user_if_absent
 from modules.utils.request import IP_ADDRESS_MAX, USER_AGENT_MAX, clip
 
 
@@ -82,3 +84,34 @@ async def test_clipped_header_values_fit_their_columns(session_factory, user_age
         stored = (await session.exec(select(Message))).one()
         assert len(stored.user_agent) == 500
         assert len(stored.ip_address) == 45
+
+
+async def test_concurrent_first_messages_create_one_user(session_factory):
+    async def create() -> tuple[User, bool]:
+        async with session_factory() as session:
+            new_user = User(username="user-1", browser_id="browser-1", country="CO")
+            return await create_user_if_absent(session, new_user)
+
+    results = await asyncio.gather(*(create() for _ in range(20)))
+
+    assert [created for _user, created in results].count(True) == 1
+    assert {user.id for user, _created in results} == {results[0][0].id}
+    assert all(isinstance(user, User) and user.country == "CO" for user, _created in results)
+    async with session_factory() as session:
+        assert await count(session, User) == 1
+
+
+async def test_create_user_if_absent_returns_the_existing_row(session_factory):
+    async with session_factory() as session:
+        first, first_created = await create_user_if_absent(
+            session, User(username="user-1", browser_id="browser-1")
+        )
+    async with session_factory() as session:
+        again, again_created = await create_user_if_absent(
+            session, User(username="user-1", browser_id="browser-2")
+        )
+
+    assert (first_created, again_created) == (True, False)
+    assert again.id == first.id
+    assert again.browser_id == "browser-1"
+    assert first.created_at is not None

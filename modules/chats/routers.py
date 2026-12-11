@@ -17,7 +17,7 @@ from modules.chats.services import add_agent_message, add_message, get_agent_mes
 from modules.chats.stream import iter_streamed_text
 from modules.chats.utils.geo import backfill_user_and_messages_geo
 from modules.users.models import User
-from modules.users.services import create_user, get_user_by_username
+from modules.users.services import create_user_if_absent, get_user_by_username
 from modules.utils.agent import Deps, chat_messages_from_history, load_model_messages
 from modules.utils.auth import get_user_id_from_auth_header
 from modules.utils.database import async_session, get_session
@@ -127,8 +127,9 @@ async def post_chat(
             city=geo_data["city"],
         )
         async with async_session() as session:
-            user = await create_user(session, user)
-        publish_user_created(user)
+            user, created = await create_user_if_absent(session, user)
+        if created:
+            publish_user_created(user)
 
     async def stream_messages():
         """Streams new line delimited JSON Messages to the client."""

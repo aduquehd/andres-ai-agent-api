@@ -43,14 +43,19 @@ def db(session_tracker) -> Iterator[SimpleNamespace]:
         session.exec = history
         return session
 
-    async def create_user(_session, user: User) -> User:
+    async def create_user_if_absent(_session, user: User) -> tuple[User, bool]:
         user.id = 2
-        return user
+        return user, True
 
     with (
         patch.object(routers, "async_session", new_session),
         patch.object(routers, "get_user_by_username", new_callable=AsyncMock) as get_user,
-        patch.object(routers, "create_user", side_effect=create_user) as create,
+        patch.object(
+            routers,
+            "create_user_if_absent",
+            new_callable=AsyncMock,
+            side_effect=create_user_if_absent,
+        ) as create,
         patch.object(
             routers,
             "get_agent_model_config",
@@ -189,3 +194,29 @@ async def test_send_clips_the_user_agent_and_ip_to_their_columns(
     for row in [user, *saved]:
         assert row.user_agent == expected_user_agent
         assert row.ip_address == "1" * 45
+
+
+@pytest.mark.parametrize("created", [True, False])
+async def test_send_publishes_user_created_only_for_the_request_that_created_the_user(
+    client: AsyncClient,
+    db: SimpleNamespace,
+    system_prompt: str,
+    kb_search: AsyncMock,
+    created: bool,
+):
+    # created=False: a concurrent first message of the same user inserted the row first.
+    db.get_user.return_value = None
+    user = User(id=7, username="user-1", browser_id="browser-1")
+    db.create_user.side_effect = None
+    db.create_user.return_value = (user, created)
+
+    with (
+        patch.object(routers, "publish_user_created") as publish_user_created,
+        agent.override(model=FunctionModel(stream_function=say_hello)),
+    ):
+        lines = await send(client, "Hi")
+
+    assert lines[-1]["content"] == "Hello."
+    assert publish_user_created.call_count == (1 if created else 0)
+    saved = [call.args[1] for call in db.add_message.await_args_list]
+    assert {m.user_id for m in saved} == {7}
