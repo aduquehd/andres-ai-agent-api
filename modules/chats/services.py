@@ -4,18 +4,19 @@ from sqlmodel import select, update
 from modules.chats.models import AgentMessage, Message
 
 
-async def add_message(session: AsyncSession, message: Message) -> Message:
-    session.add(message)
-    await session.commit()
-    await session.refresh(message)
-    return message
+async def save_turn(
+    session: AsyncSession, agent_message: AgentMessage, outgoing: Message, incoming: Message
+) -> None:
+    """Store a chat turn in one transaction: all three rows, or none.
 
-
-async def add_agent_message(session: AsyncSession, agent_message: AgentMessage) -> AgentMessage:
-    session.add(agent_message)
+    Each flush inserts one row, so the ids follow the order agent message,
+    outgoing, incoming. The rows keep their ids after the commit because the
+    session factory does not expire them.
+    """
+    for row in (agent_message, outgoing, incoming):
+        session.add(row)
+        await session.flush()
     await session.commit()
-    await session.refresh(agent_message)
-    return agent_message
 
 
 async def get_agent_messages(

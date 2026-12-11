@@ -1,8 +1,11 @@
+import asyncio
 import json
+import logging
 import time
 from datetime import UTC, datetime
 from typing import Annotated
 
+import anyio
 import logfire
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, Request
 from fastapi.responses import Response, StreamingResponse
@@ -13,20 +16,77 @@ from modules.admin.realtime import publish_message_created, publish_user_created
 from modules.agent.agent import agent
 from modules.agent.services import build_model_settings, get_agent_model_config
 from modules.chats.models import AgentMessage, Message, MessageDirectionEnum
-from modules.chats.services import add_agent_message, add_message, get_agent_messages
+from modules.chats.services import get_agent_messages, save_turn
 from modules.chats.stream import iter_streamed_text
 from modules.chats.utils.geo import backfill_user_and_messages_geo
 from modules.users.models import User
-from modules.users.services import create_user, get_user_by_username
+from modules.users.services import create_user_if_absent, get_user_by_username
 from modules.utils.agent import Deps, chat_messages_from_history, load_model_messages
 from modules.utils.auth import get_user_id_from_auth_header
 from modules.utils.database import async_session, get_session
 from modules.utils.geo import get_geographic_data
 from modules.utils.rate_limit import RateLimiter, get_client_ip_identifier
-from modules.utils.request import get_browser_id, get_client_ip, get_user_agent
+from modules.utils.request import (
+    IP_ADDRESS_MAX,
+    USER_AGENT_MAX,
+    clip,
+    get_browser_id,
+    get_client_ip,
+    get_user_agent,
+)
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# How long saving a streamed turn may take, the wait for a pooled connection included.
+SAVE_TURN_TIMEOUT_S = 10
+
+
+def _error_type(exc: BaseException) -> str:
+    """Name the error's class and its root cause's: why it failed, without any row values."""
+    root = exc
+    while isinstance(root.__cause__, Exception):  # not the CancelledError behind a timeout
+        root = root.__cause__
+    if root is exc:
+        return type(exc).__name__
+    return f"{type(exc).__name__} ({type(root).__name__})"
+
+
+async def _save_answered_turn(
+    user_db_id: int, agent_message: AgentMessage, outgoing: Message, incoming: Message
+) -> bool:
+    """Save a turn whose whole answer the client already has; False if it was not saved.
+
+    The save is shielded from cancellation: a client that leaves now (the Stop
+    button, a closed tab) makes Starlette cancel the response stream, which
+    would lose an answered turn. It has a deadline instead. It is not retried,
+    because a commit that timed out may still have landed and a second one
+    could store the turn twice.
+
+    A failure is logged at ERROR (Sentry, stderr and Logfire) with users.id
+    (user_db_id) and the error's type only: never the prompt, the answer or
+    the User-Id header value, and no traceback, whose frames hold them.
+    """
+    try:
+        # Starlette cancels through an anyio scope, so the shield is anyio's. The
+        # deadline is asyncio's: it cancels once, so SQLAlchemy can still close a
+        # connection it interrupted, where anyio's would cancel that cleanup too.
+        with anyio.CancelScope(shield=True):
+            async with asyncio.timeout(SAVE_TURN_TIMEOUT_S):
+                async with async_session() as session:
+                    await save_turn(session, agent_message, outgoing, incoming)
+    except Exception as exc:  # noqa: BLE001 - logged below, without the traceback on purpose
+        error_type = _error_type(exc)
+        logger.error("Chat turn answered but not saved (users.id %s): %s", user_db_id, error_type)
+        logfire.error(
+            "Chat turn answered but not saved (users.id {user_db_id}): {error_type}",
+            user_db_id=user_db_id,
+            error_type=error_type,
+        )
+        return False
+    return True
 
 
 async def _get_user_geo_data(
@@ -102,8 +162,9 @@ async def post_chat(
     now = datetime.now(UTC)
     start_time = time.time()
 
-    client_ip = get_client_ip(request)
-    user_agent = get_user_agent(request)
+    # Clipped to the columns they are stored in, on the user and on both messages.
+    client_ip = clip(get_client_ip(request), IP_ADDRESS_MAX)
+    user_agent = clip(get_user_agent(request), USER_AGENT_MAX)
     browser_id = get_browser_id(request)
 
     geo_data = await _get_user_geo_data(user, client_ip, background_tasks)
@@ -119,8 +180,9 @@ async def post_chat(
             city=geo_data["city"],
         )
         async with async_session() as session:
-            user = await create_user(session, user)
-        publish_user_created(user)
+            user, created = await create_user_if_absent(session, user)
+        if created:
+            publish_user_created(user)
 
     async def stream_messages():
         """Streams new line delimited JSON Messages to the client."""
@@ -212,11 +274,10 @@ async def post_chat(
             city=geo_data["city"],
         )
 
-        async with async_session() as session:
-            await add_agent_message(session, agent_message)
-            await add_message(session, outgoing)
+        # The client has the whole answer, so the stream ends normally either way.
+        if await _save_answered_turn(user.id, agent_message, outgoing, incoming):
+            # Only after the commit, so the admin feed never shows a turn that was rolled back.
             publish_message_created(outgoing)
-            await add_message(session, incoming)
             publish_message_created(incoming)
 
     return StreamingResponse(
