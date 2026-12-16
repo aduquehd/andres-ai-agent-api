@@ -24,8 +24,8 @@ async def get_client_ip_identifier(request: Request) -> str:
     """
     Get client IP address as identifier for rate limiting.
 
-    This uses the same IP extraction logic as the geo data implementation,
-    handling CloudFlare, proxies, and load balancers.
+    This is the same address the chat endpoints store and geolocate; see
+    get_client_ip for which headers it trusts.
     """
     return get_client_ip(request)
 

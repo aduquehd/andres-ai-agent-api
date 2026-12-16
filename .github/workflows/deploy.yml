@@ -32,6 +32,35 @@ jobs:
     runs-on: ubuntu-latest
     # A rollback redeploys an image that already passed these checks.
     if: inputs.image_tag == ''
+    # A disposable Redis and Postgres for the tests that need them (the admin
+    # login limits, the chat writes). Postgres is not on 5432, so the app's own
+    # DB_CONNECTION_STRING default in tests/conftest.py still reaches no database.
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: chat_test
+        ports:
+          - 55491:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d chat_test"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/0
+      TEST_DATABASE_URL: postgresql+asyncpg://test:test@localhost:55491/chat_test
     steps:
       - uses: actions/checkout@v7
       # setup-uv stopped publishing floating major tags after v7, so this is
